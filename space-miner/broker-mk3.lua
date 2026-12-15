@@ -167,8 +167,9 @@ local brokerState = {
   -- a node is coping with a transient fault; dispatch continues.
   nodeRecast = {},
   jobs = {},
-  -- itemName -> asteroid, for needs no drone in stock can reach. Rebuilt every
-  -- dispatch so it clears itself the moment a suitable drone appears.
+  -- itemName -> { asteroid, why, kit }, for needs no module, drone or kit we
+  -- have can reach. Rebuilt every dispatch so it clears itself the moment
+  -- suitable hardware appears.
   blocked = {},
   cooldowns = {},
   lastDustSyncTime = 0,
@@ -185,6 +186,46 @@ local brokerState = {
   telemetryReady = false,
   priorityMode = "threshold", -- "threshold" (lowest fill first) | "rarity" (dust priority first)
 }
+
+-- MODULE TIER
+--
+-- An asteroid has a minimum mining module tier (config's minModule) as well as a
+-- drone range, and the game enforces both. A module under the minimum does not
+-- fail: it runs, and mines whatever else is in range. So an MK-II sent after
+-- Ichorium (MK-III only) came back with Europium, Ichorium stayed at 0%, and
+-- the broker sent it again.
+--
+-- Every question about what can be mined goes through these two, so dispatch and
+-- the dust panel cannot disagree about it.
+--
+-- Fields, not locals: the main chunk is at Lua's 200-local ceiling.
+brokerState.tierNames = { "MK-I", "MK-II", "MK-III" }
+
+-- 1-3, or 0 for a tier string we do not recognise, which can mine nothing.
+brokerState.tierOf = function(mod)
+  for n, name in ipairs(brokerState.tierNames) do
+    if mod.tier == name then return n end
+  end
+  return 0
+end
+
+-- Is this module's tier high enough for this asteroid?
+brokerState.tierCanMine = function(mod, asteroid)
+  local a = config.asteroids[asteroid]
+  return a ~= nil and brokerState.tierOf(mod) >= (a.minModule or 1)
+end
+
+-- Is any module we have, busy or not, able to take this asteroid? A module
+-- pinned elsewhere never will, whatever its tier.
+brokerState.fleetCanMine = function(asteroid)
+  for _, m in ipairs(modules) do
+    if m.dialect and (not m.pinnedAsteroid or m.pinnedAsteroid == asteroid)
+       and brokerState.tierCanMine(m, asteroid) then
+      return true
+    end
+  end
+  return false
+end
 
 -- CYCLE ACCOUNTING
 --
@@ -1173,6 +1214,7 @@ end
 local function tryDispatch(mod, asteroid, droneKey, avail, availKit)
   local asteroidData = config.asteroids[asteroid]
   if not asteroidData then return false end
+  if not brokerState.tierCanMine(mod, asteroid) then return false end
   if not droneKey then return false end
 
   local droneTier = config.droneTierKeys[droneKey]
@@ -1498,6 +1540,15 @@ local function tryDispatchPinned(mod, avail, availKit, minKitsForLoad)
     end
     return false
   end
+  if not brokerState.tierCanMine(mod, asteroid) then
+    if not mod.pinWarned then
+      logger:warn("[PIN] M%d (%s) is pinned to %s, which needs an %s module; it will stay idle",
+        mod.index, tostring(mod.tier), asteroid,
+        tostring(brokerState.tierNames[asteroidData.minModule or 1]))
+      mod.pinWarned = true
+    end
+    return false
+  end
   for _, droneKey in ipairs(config.droneKeyOrder) do
     if (avail[droneKey] or 0) > 0 then
       local droneTier = config.droneTierKeys[droneKey]
@@ -1648,12 +1699,14 @@ local function dispatchBatch()
   -- dispatched: with Ruby Dust needing tier 2-6 and only tier 1, 7 and 9 drones
   -- in stock, four of nine modules sat idle indefinitely while one asteroid was
   -- held at its cap.
-  -- Returns true, or false plus WHY. The reason matters: "no drone of the right
-  -- tier" and "not enough kits for the drone we do have" need different actions
-  -- from you, and a message naming the wrong one is worse than none.
+  -- Returns true, or false plus WHY. The reason matters: "no module of the right
+  -- tier", "no drone of the right tier" and "not enough kits for the drone we do
+  -- have" need different actions from you, and a message naming the wrong one is
+  -- worse than none. Module first: no drone or kit helps without it.
   local function reachAsteroid(asteroid)
     local a = config.asteroids[asteroid]
     if not a then return false, "noast" end
+    if not brokerState.fleetCanMine(asteroid) then return false, "module" end
     local sawDrone, wantKit = false, nil
     for key, n in pairs(reachAvail) do
       if (n or 0) > 0 then
@@ -2305,6 +2358,9 @@ local function drawDustPanel()
           tostring(stuck.kit), stuck.asteroid)
       elseif stuck.why == "noast" then
         detail = "      NO ASTEROID MAPPING -- cannot be mined"
+      elseif stuck.why == "module" then
+        detail = string.format("      NEEDS %s MODULE for %s",
+          tostring(brokerState.tierNames[a and a.minModule or 1]), stuck.asteroid)
       else
         detail = string.format("      NO DRONE for %s (needs tier %d-%d)",
           stuck.asteroid, a and a.minDrone or 0, a and a.maxDrone or 0)

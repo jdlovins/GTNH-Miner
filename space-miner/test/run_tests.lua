@@ -785,6 +785,150 @@ for _, why in ipairs({ "takes tier", "none free", "kits %d < %d" }) do
 end
 
 -- =============================================================================
+section("module tier -- no module is sent after an asteroid it cannot mine")
+-- =============================================================================
+-- An MK-II was dispatched to Ichorium, which is MK-III only. The game does not
+-- refuse: the module mines whatever else is at that distance, the Ichorium need
+-- stays at 0%, and it is sent again. Dispatch and the dust panel each ask whether
+-- an asteroid can be mined, and the two have to agree.
+do
+  local function lift(pat)
+    return assert(broker:match(pat), "not found in broker-mk3.lua: " .. pat)
+  end
+  local src = table.concat({
+    lift("(brokerState%.tierNames = .-\nbrokerState%.fleetCanMine = .-\nend\n)"),
+    lift("(local function sourcesOf.-\nend\n)"),
+    lift("(local function findNeedsList.-\nend\n)"),
+    lift("(local function getOptimalDistance.-\nend\n)"),
+    lift("(local function moduleHolds.-\nend\n)"),
+    lift("(local function tryDispatch%(.-\nend\n)"),
+    lift("(local function asteroidCap.-\nend\n)"),
+    lift("(local function activeAsteroidCounts.-\nend\n)"),
+    lift("(local function tryDispatchPinned.-\nend\n)"),
+    lift("(local function dispatchBatch.-\nend\n)"),
+    "return tryDispatch, dispatchBatch",
+  }, "\n")
+
+  -- config.lua looks for its siblings in /home and the current directory, so it
+  -- gets a dofile that finds them here. user_config.lua is refused: these cases
+  -- are about the shipped data, not whatever this checkout has been set to.
+  local cfg = assert(load(slurp("config.lua"), "config.lua", "t", setmetatable({
+    dofile = function(path)
+      local name = path:match("[^/]+$")
+      if name == "user_config.lua" then error("not in tests") end
+      return dofile(ROOT .. "/" .. name)
+    end,
+  }, { __index = _G })))()
+  local plenty = setmetatable({}, { __index = function() return 9999 end })
+  local warned
+
+  -- mods: { {tier=, status=, job=, pin=} ... }; needs: asteroid names, most
+  -- important first; drones: free drones by key.
+  local function fleet(mods, needs, drones)
+    warned = {}
+    local conds, targets = {}, {}
+    for i, ast in ipairs(needs) do
+      conds[i] = { itemName = ast .. " item", amountToMaintain = 100 }
+      targets[ast .. " item"] = { asteroid = ast, priority = i }
+    end
+    for i, m in ipairs(mods) do
+      m.index, m.dialect, m.status = i, "2.9", m.status or "IDLE"
+      m.pinnedAsteroid = m.pin
+    end
+    local env = setmetatable({
+      modules = mods,
+      nodeId = "test",
+      config = setmetatable({ conditions = conds, dustTargets = targets,
+                              droneStock = drones }, { __index = cfg }),
+      computer = { uptime = function() return 1000 end },
+      logger = { info = function() end,
+                 warn = function(_, f, ...) warned[#warned + 1] = string.format(f, ...) end },
+      brokerState = { dust = {}, jobs = {}, priorityMode = "rarity",
+        drills = setmetatable({}, { __index = function() return { kits = 9999 } end }) },
+      availableDrones = function()
+        local t = {}
+        for k, v in pairs(drones) do t[k] = v end
+        return t
+      end,
+      availableKits   = function() return setmetatable({}, getmetatable(plenty)) end,
+      getIdleModules  = function()
+        local t = {}
+        for _, m in ipairs(mods) do if m.status == "IDLE" then t[#t + 1] = m end end
+        return t
+      end,
+      pruneStaleJobs = function() end, hasPlasma = function() return true end,
+      loadSlotsFree = function() return math.huge end,
+      preferHolder = function() return nil end,
+      beginLoad = function() end, returnItemsToME = function() end,
+    }, { __index = _G })
+    local try, batch = assert(load(src, "tier", "t", env))()
+    return env.brokerState, try, batch, env
+  end
+  local function on(m) return m.job and m.job.asteroid end
+
+  -- Every asteroid against every module tier, on a drone it accepts.
+  local wrong, badDist = {}, {}
+  for ast, a in pairs(cfg.asteroids) do
+    for n, tier in ipairs({ "MK-I", "MK-II", "MK-III" }) do
+      local key
+      for k, t in pairs(cfg.droneTierKeys) do if t == a.minDrone then key = k end end
+      local m = { tier = tier }
+      local _, try = fleet({ m }, { ast }, { [key] = 1 })
+      if try(m, ast, key, { [key] = 1 }, plenty) ~= (n >= a.minModule) then
+        wrong[#wrong + 1] = ast .. "/" .. tier
+      end
+      if m.job and (m.job.distance < a.minDist or m.job.distance > a.maxDist) then
+        badDist[#badDist + 1] = ast .. "/" .. tier
+      end
+    end
+  end
+  ck("dispatch follows minModule everywhere", table.concat(wrong, " "), "")
+  ck("every dispatch is at a valid distance", table.concat(badDist, " "), "")
+
+  -- The reported case, through dispatchBatch: skip it, say why, mine the next.
+  local m = { tier = "MK-II" }
+  local st, _, batch = fleet({ m }, { "Ichorium", "Infinity Catalyst" }, { uev = 1 })
+  batch()
+  ck("MK-II passes over Ichorium",    on(m), "Infinity Catalyst")
+  local b = st.blocked["Ichorium item"]
+  ck("dust panel is told why",        b and b.why, "module")
+  ck("a need it can mine is clear",   st.blocked["Infinity Catalyst item"], nil)
+  ck("panel names the module tier",   broker:find("NEEDS %s MODULE for %s", 1, true) ~= nil, true)
+
+  -- Mixed fleet: the MK-III takes it, whichever slot it is in.
+  local lo, hi = { tier = "MK-II" }, { tier = "MK-III" }
+  st, _, batch = fleet({ lo, hi }, { "Ichorium", "Infinity Catalyst" }, { uev = 2 })
+  batch()
+  ck("mixed fleet: MK-III gets Ichorium", on(hi), "Ichorium")
+  ck("mixed fleet: MK-II gets the other", on(lo), "Infinity Catalyst")
+  ck("mixed fleet: nothing blocked",      next(st.blocked), nil)
+
+  -- An unrecognised tier string is refused rather than guessed at.
+  m = { tier = "MK-9" }
+  local _, try = fleet({ m }, { "Coal" }, { lv = 1 })
+  ck("unknown tier mines nothing", try(m, "Coal", "lv", { lv = 1 }, plenty), false)
+
+  -- A need with several sources falls through to one the fleet can mine. Built
+  -- by hand: which items ship with such a pair is the generator's business.
+  m = { tier = "MK-II" }
+  local env
+  st, _, batch, env = fleet({ m }, { "Ichorium" }, { uev = 1 })
+  env.config.dustTargets = {}
+  env.config.itemSources = { ["Ichorium item"] = { "Ichorium", "Infinity Catalyst" } }
+  batch()
+  ck("MK-II falls to the next source", on(m), "Infinity Catalyst")
+  ck("a need with a usable source is clear", next(st.blocked), nil)
+
+  -- PINNED past its tier: idle, and said once rather than every batch.
+  m = { tier = "MK-II", pin = "Ichorium" }
+  st, _, batch = fleet({ m }, { "Ichorium" }, { uev = 1 })
+  batch(); batch()
+  ck("pin past tier stays idle",  m.status, "IDLE")
+  ck("pin past tier warns once",  #warned, 1)
+  ck("pin warning names the tier", (warned[1] or ""):find("MK-III", 1, true) ~= nil, true)
+end
+
+-- =============================================================================
 section("header buttons -- SETTINGS and PAUSE, clickable and keyable")
 -- =============================================================================
 -- Source assertions: the dashboard needs a GPU, a screen and six modules, none
